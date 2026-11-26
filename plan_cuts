@@ -1,0 +1,148 @@
+"""plan_cuts.py - Phase 2 + Phase 3 helper.
+Usage: python plan_cuts.py defect_path.fcsv BAR_RADIUS_MM [N_SEGMENTS]
+Input : defect_path.fcsv - a Markups curve/fiducial list exported from 3D Slicer,
+ placed along the CENTER of the removed jaw section (about 10-15 points).
+Output: plan.json - joints, cut planes, segment lengths (used by the other scripts)
+ plan_report.txt - human-readable summary for your lab notebook
+ bar.scad - OpenSCAD source for the printable fibula stand-in bar
+ jig.scad - OpenSCAD source for the flat assembly plate
+ freehand_template.svg - print at 100% scale: planned cut lines for the freehand group
+All lengths in mm, angles in degrees.
+"""
+import sys, json, itertools
+import numpy as np
+import pandas as pd
+path_file = sys.argv[1]
+R = float(sys.argv[2]) # radius of the fibula stand-in bar
+N = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+# saw blade thickness you MEASURE in Phase 3 (edit this). Slot width = blade + 0.3 mm.
+BLADE_T = 0.30
+SLOT_W = BLADE_T + 0.30
+# 1. read the path (columns 1..3 of a Slicer .fcsv are x, y, z in mm)
+pts = pd.read_csv(path_file, comment="#", header=None).iloc[:, 1:4].to_numpy(float)
+seg_len = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+s = np.r_[0, np.cumsum(seg_len)]
+Ltot = s[-1]
+t = np.linspace(0, Ltot, 400)
+dense = np.column_stack([np.interp(t, s, pts[:, k]) for k in range(3)])
+at = lambda a: np.array([np.interp(a, s, pts[:, k]) for k in range(3)])
+# 2. is the path roughly flat? (the method assumes it is)
+c = dense.mean(0)
+_, S, Vt = np.linalg.svd(dense - c)
+plane_n = Vt[2]
+oop_rms = S[2] / np.sqrt(len(dense))
+print(f"Path length {Ltot:.1f} mm, out-of-plane RMS {oop_rms:.2f} mm")
+if oop_rms > 3:
+ print("WARNING: path is not flat (>3 mm). Re-place points or accept the limitation.")
+def poly_dev(J):
+ """RMS distance from the dense path to the polyline through joints J."""
+ d = np.full(len(dense), np.inf)
+ for a, b in zip(J[:-1], J[1:]):
+ ab = b - a
+ u = np.clip(((dense - a) @ ab) / (ab @ ab), 0, 1)
+ d = np.minimum(d, np.linalg.norm(dense - (a + u[:, None] * ab), axis=1))
+ return np.sqrt(np.mean(d ** 2))
+# 3. choose joint positions by brute-force search (no fancy optimizer needed)
+grid = np.linspace(0.08, 0.92, 29) * Ltot
+best = (1e9, None)
+for combo in itertools.combinations(grid, N - 1):
+ if np.min(np.diff(np.r_[0, combo, Ltot])) < 12: # no segment shorter than 12 mm
+ continue
+ J = np.array([at(0)] + [at(a) for a in combo] + [at(Ltot)])
+ dev = poly_dev(J)
+ if dev < best[0]:
+ best = (dev, J)
+dev, J = best
+J = J - ((J - c) @ plane_n)[:, None] * plane_n # flatten joints onto the best-fit plane
+dev = poly_dev(J)
+print(f"Best {N}-segment fit: RMS deviation from path = {dev:.2f} mm")
+# 4. directions, turning angles, bend side
+d = np.diff(J, axis=0)
+chord = np.linalg.norm(d, axis=1)
+d = d / chord[:, None]
+turn_axes = [np.cross(d[i - 1], d[i]) for i in range(1, N)]
+m = plane_n if sum(np.dot(plane_n, a) for a in turn_axes) > 0 else -plane_n
+Detailed Procedures · Page 15
+turns = np.array([np.degrees(np.arctan2(np.dot(m, np.cross(d[i - 1], d[i])),
+ np.dot(d[i - 1], d[i]))) for i in range(1, N)])
+if np.any(turns < 0):
+ sys.exit("This path bends both ways (S-shape). This beginner method needs one bend direction.")
+beta = np.r_[0, turns / 2, 0] # half-turn at each joint (0 at both ends)
+X = np.cross(m, d) # bend-side direction for each segment
+print("Turn angle at each joint (deg):", np.round(turns, 1))
+# 5. lay the segments out along the straight bar
+gap = max(5.0, 2 * R * np.tan(np.radians(beta.max())) + 2.0)
+z_prox, z_dist, z = [], [], 8.0
+for i in range(N):
+ z_prox.append(z)
+ z_dist.append(z + chord[i])
+ z = z_dist[-1] + gap
+bar_len = z_dist[-1] + 8.0
+planes = [] # one dict per cut plane (2 per segment)
+for i in range(N):
+ planes.append(dict(seg=i, kind="proximal", z=z_prox[i], tilt=-beta[i]))
+ planes.append(dict(seg=i, kind="distal", z=z_dist[i], tilt=+beta[i + 1]))
+plan = dict(R=R, N=N, joints=J.tolist(), d=d.tolist(), X=X.tolist(), beta=beta.tolist(),
+ chord=chord.tolist(), z_prox=z_prox, z_dist=z_dist, planes=planes,
+ bar_len=bar_len, slot_w=SLOT_W, rms_dev=dev, oop_rms=oop_rms)
+json.dump(plan, open("plan.json", "w"), indent=1)
+with open("plan_report.txt", "w") as f:
+ f.write(f"Segments: {N} Path RMS deviation: {dev:.2f} mm Out-of-plane RMS: {oop_rms:.2f} mm\n")
+ f.write(f"Bar radius {R} mm, bar length {bar_len:.1f} mm, slot width {SLOT_W:.2f} mm\n\n")
+ f.write("seg prox_z prox_tilt dist_z dist_tilt centerline_len\n")
+ for i in range(N):
+ f.write(f"{i+1:>3} {z_prox[i]:8.2f} {-beta[i]:10.2f} {z_dist[i]:9.2f} {beta[i+1]:10.2f} {chord[i]:12.2f}\n")
+print(open("plan_report.txt").read())
+# 6. OpenSCAD files for the bar and the assembly jig (guides come from make_guides.py)
+open("bar.scad", "w").write(f"""// bar.scad - fibula stand-in. Axis = z. Mark the +x side with a marker line.
+$fn = 120;
+cylinder(r = {R}, h = {bar_len:.3f});
+""")
+# Assembly jig: flat plate with a 10 mm grid, a stop block at the start of the path, and an
+# engraved target cross at the planned END of the reconstruction.
+e_u, e_v = d[0], X[0] # plate axes: first segment direction, bend side
+uv = np.array([[(p - J[0]) @ e_u, (p - J[0]) @ e_v] for p in J])
+phi = np.degrees(np.arctan2(d[-1] @ e_v, d[-1] @ e_u)) # direction of the last segment on the plate
+umin, vmin = uv.min(0) - 25; umax, vmax = uv.max(0) + 25
+grid = "\n".join(
+ [f" translate([{u},{vmin},1.6]) cube([0.4,{vmax - vmin:.2f},0.5]);" for u in np.arange(np.ceil(umin / 10) * 10,
+ umax, 10)] +
+ [f" translate([{umin},{v},1.6]) cube([{umax - umin:.2f},0.4,0.5]);" for v in np.arange(np.ceil(vmin / 10) * 10,
+ vmax, 10)])
+open("jig.scad", "w").write(f"""// jig.scad - flat assembly plate. Place the cut segments on it, first end cap against
+ the block.
+// Plate u-axis = direction of segment 1; +v = inside of the bend.
+difference() {{
+ union() {{
+ translate([{umin:.2f},{vmin:.2f},0]) cube([{umax - umin:.2f},{vmax - vmin:.2f},2]); // plate
+ translate([-10,{uv[0][1] - 20:.2f},0]) cube([10,40,{2 * R + 6:.1f}]); // stop block
+ }}
+{grid}
+ // target cross for the END of the reconstruction (engraved 0.8 mm deep)
+ translate([{uv[-1][0]:.3f},{uv[-1][1]:.3f},1.2]) rotate([0,0,{phi:.3f}]) {{
+ translate([-6,-0.3,0]) cube([12,0.6,1]);
+ translate([-0.3,-6,0]) cube([0.6,12,1]);
+ }}
+}}
+// Planned end-point of the chain on the plate: u = {uv[-1][0]:.2f} mm, v = {uv[-1][1]:.2f} mm, direction {phi:.1f}
+ deg
+""")
+print("Wrote plan.json, plan_report.txt, bar.scad, jig.scad")
+# 7. Freehand template: side view of the bar (top edge = +x side) with the planned cut lines.
+# Print at 100% scale. The slanted lines are where the freehand group must cut.
+W, H = bar_len + 10, 2 * R + 24
+lines = []
+for p in planes:
+ z0, tn = p["z"] + 5, np.tan(np.radians(p["tilt"]))
+ lines.append(f'<line x1="{z0 - R * tn:.2f}" y1="{12 + 0:.2f}" x2="{z0 + R * tn:.2f}" y2="{12 + 2 * R:.2f}"
+ stroke="black" stroke-width="0.3"/>')
+svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W:.1f}mm" height="{H:.1f}mm" viewBox="0 0 {W:.1f} {H:.1f}">
+<rect x="5" y="12" width="{bar_len:.2f}" height="{2 * R:.2f}" fill="none" stroke="gray" stroke-width="0.3"/>
+{chr(10).join(lines)}
+<text x="5" y="9" font-size="3" font-family="sans-serif">+x side (marker line) - TOP edge. Proximal end (P) = LEFT.
+ Print at 100% scale.</text>
+<line x1="5" y1="{H - 5:.1f}" x2="55" y2="{H - 5:.1f}" stroke="black" stroke-width="0.4"/>
+<text x="5" y="{H - 7:.1f}" font-size="3" font-family="sans-serif">this bar must measure 50 mm</text>
+</svg>"""
+open("freehand_template.svg", "w").write(svg)
+print("Wrote freehand_template.svg")
